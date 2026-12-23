@@ -28,3 +28,7 @@ If `Code.gs` changes, use Deploy, Manage deployments, Edit, **New version**. A n
 - **Locks:** a lock hides documents from other family members, not from the vault account. If a member is removed, their locked book stays locked.
 - **Privacy:** the files are private to the vault account but not separately encrypted. Anyone who can sign in to that account can read them.
 - **These are copies.** They do not replace the original papers or government-issued DigiLocker documents.
+
+## Updating the website
+
+Browsers keep a copy of the files for a while. After changing any `.js` or `.css` file, raise the `?v=` number on all four links in `index.html`, so that everyone gets matching new files.
