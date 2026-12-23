@@ -1,688 +1,509 @@
-// Screens and actions. Everything from the server is shown with textContent or value.
-(() => {
-  const TYPES = ["Aadhaar card", "PAN card", "Passport", "Voter ID", "Driving licence", "Ration card",
-    "Birth certificate", "Marriage certificate", "Education certificate", "Medical record", "Insurance policy",
-    "Property paper", "Vehicle paper", "Bank or investment", "Will or legal paper", "Other"];
-  const MAX = 10 * 1024 * 1024;
-  const EXT = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "application/pdf": "pdf" };
-  const BIN = "Deleted files stay in the owner's Google Drive bin for 30 days.";
+"use strict";
+const $ = (id) => document.getElementById(id);
+const TYPES = ["Aadhaar card", "PAN card", "Passport", "Voter ID", "Driving licence", "Ration card", "Birth certificate", "Marriage certificate", "Education certificate", "Medical record", "Insurance policy", "Property paper", "Vehicle paper", "Bank or investment", "Will or legal paper", "Other"];
+const RELATIONS = ["Self", "Spouse", "Father", "Mother", "Son", "Daughter", "Brother", "Sister", "Grandfather", "Grandmother", "Other"];
+const EXTENSION = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "application/pdf": "pdf" };
+const MAX_BYTES = 10 * 1024 * 1024;
+const HOUSE_RULE = "Hidden from other family members. The vault account can still open it.";
 
-  const app = document.getElementById("app");
-  const overlay = document.getElementById("overlay");
+let vault = { me: {}, people: [], documents: [], members: [] };
+let chosen = ""; // the id of the chosen book, or empty for all documents
+let busy = false; // true while something is being saved, so that a sheet cannot be closed halfway
 
-  let data = null;           // { me, people, documents, members }
-  let chosen = "all";        // person shown on the home screen
-  let query = "";
-  let screen = "signin";
-  let busy = false;          // one write at a time
-  let dirty = false;         // a form has unsaved typing
-  let cleanup = null;        // releases memory when a screen closes
-
-  // ---------- Small helpers ----------
-
-  function el(tag, props, ...kids) {
-    const node = document.createElement(tag);
-    for (const [key, value] of Object.entries(props || {})) {
-      if (value == null || value === false) continue;
-      if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
-      else if (key === "text") node.textContent = value;
-      else if (key in node && key !== "list") node[key] = value;
-      else node.setAttribute(key, value);
-    }
-    node.append(...kids.flat().filter((k) => k != null && k !== false));
-    return node;
+// Builds an element. Text always goes in as text, never as HTML.
+function h(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value == null || value === false) continue;
+    if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (key in node && key !== "list") node[key] = value;
+    else node.setAttribute(key, value === true ? "" : value);
   }
-  const button = (label, onclick, cls) => el("button", { type: "button", text: label, onclick, className: cls || "" });
-  const message = () => el("p", { className: "message", role: "status", "aria-live": "polite" });
-  const say = (box, text, isError) => { box.textContent = text; box.classList.toggle("error", !!isError); };
-  const field = (label, input, hint) => el("label", { className: "field" }, el("span", { text: label }), input, hint && el("small", { text: hint }));
+  node.append(...children.flat().filter((c) => c != null && c !== false));
+  return node;
+}
+const btn = (text, onclick, className = "") => h("button", { type: "button", className, onclick }, text);
+const options = (values, picked) => values.map((v) => h("option", { value: v, selected: v === picked }, v));
 
-  function show(name, ...nodes) {
-    if (cleanup) cleanup();
-    cleanup = null;
-    dirty = false;
-    screen = name;
-    app.replaceChildren(...nodes.flat().filter(Boolean));
-    window.scrollTo(0, 0);
-    const heading = app.querySelector("h1");
-    if (heading) { heading.tabIndex = -1; heading.focus({ preventScroll: true }); }
-    // Lets the phone's Back button return to the list instead of leaving the site.
-    if (name !== "home" && name !== "signin" && !(history.state && history.state.sub)) history.pushState({ sub: true }, "");
-  }
+const person = (id) => vault.people.find((p) => p.id === id);
+const nameOf = (doc) => person(doc.personId)?.name || "Unknown person";
+const day = (s) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+const nice = (s) => day(s).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
+const size = (n) => (n > 1e6 ? (n / 1e6).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1e3)) + " KB");
+const count = (n) => n + (n === 1 ? " document" : " documents");
+function daysLeft(doc) {
+  if (!doc.expires) return Infinity;
+  const t = new Date();
+  return Math.round((day(doc.expires) - new Date(t.getFullYear(), t.getMonth(), t.getDate())) / 864e5);
+}
+function expiry(doc) {
+  const n = daysLeft(doc);
+  if (n > 90) return "";
+  return n < 0 ? "Expired" : n === 0 ? "Expires today" : `Expires in ${n} day${n === 1 ? "" : "s"}`;
+}
 
-  function mayLeave() {
-    if (busy) return false;
-    return !dirty || confirm("Leave without saving? What you typed will be lost.");
-  }
+let noteTimer;
+function note(text) {
+  const box = $("note");
+  box.textContent = text;
+  if (box.showPopover) { box.hidden = false; box.popover = "manual"; if (box.matches(":popover-open")) box.hidePopover(); box.showPopover(); } // stays above open sheets
+  box.hidden = false;
+  clearTimeout(noteTimer);
+  noteTimer = setTimeout(() => { box.hidden = true; }, 5000);
+}
 
-  function goHome() {
-    renderHome();
-    if (history.state && history.state.sub) history.back();
-  }
+// ---------- Home ----------
+async function refresh() {
+  vault = await Api.call("list");
+  draw();
+}
+function keep(doc) {
+  vault.documents = vault.documents.filter((d) => d.id !== doc.id).concat(doc);
+  draw();
+}
 
-  window.addEventListener("popstate", () => {
-    if (screen === "home" || screen === "signin") return;
-    if (mayLeave()) renderHome();
-    else history.pushState({ sub: true }, "");
-  });
-  window.addEventListener("beforeunload", (e) => { if (dirty || busy) e.preventDefault(); });
+function draw() {
+  if (chosen && !person(chosen)?.canOpen) chosen = "";
+  const people = [...vault.people].sort((a, b) => b.mine - a.mine);
+  const book = person(chosen);
+  $("books").replaceChildren(
+    ...people.map((p) => {
+      const total = vault.documents.filter((d) => d.personId === p.id).length;
+      return h("button", { type: "button", className: "book", "aria-pressed": String(p.id === chosen), onclick: () => choose(p) },
+        h("b", {}, p.name),
+        h("span", {}, p.relation, p.relation && h("br"), p.locked && "Locked", p.locked && p.canOpen && h("br"), p.canOpen && count(total)));
+    }),
+    btn("Add person", () => personForm(), "book add-book"));
+  $("heading").textContent = book ? book.name : "All documents";
+  $("show-all").hidden = !book;
+  $("edit-person").hidden = !book;
+  $("lock-book").hidden = !book?.canLock;
+  if (book) $("lock-book").textContent = (book.locked ? "Unlock " : "Lock ") + (book.mine ? "my book" : "this book");
+  $("family-access").hidden = vault.me.role !== "owner";
+  $("who").textContent = "Signed in as " + vault.me.email;
+  drawDocuments();
+}
 
-  function lock(on) {
-    busy = on;
-    app.querySelectorAll("button[data-write], .lockable").forEach((n) => { n.disabled = on; });
-  }
-  const writeButton = (label, onclick, cls) => {
-    const b = button(label, onclick, cls);
-    b.dataset.write = "1";
-    return b;
-  };
-
-  // Shows an error. A removed member is sent out at once.
-  function handle(err, box) {
-    if (err.code === "cancelled") return;
-    if (err.code === "not_member") return leave(err.message);
-    if (!err.code) console.error(err);
-    say(box, err.code ? err.message : "Something went wrong. Reload the page and try again.", true);
-  }
-
-  const person = (id) => data.people.find((p) => p.id === id);
-  const personName = (id) => (person(id) || { name: "Unknown" }).name;
-  const upsert = (doc) => {
-    const i = data.documents.findIndex((d) => d.id === doc.id);
-    if (i < 0) data.documents.push(doc); else data.documents[i] = doc;
-  };
-  async function refresh() { data = await Vault.request("list"); }
-
-  function niceDate(value) {
-    if (!value) return "";
-    const d = new Date(value.length === 10 ? value + "T00:00:00" : value);
-    return isNaN(d) ? value : d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
-  }
-
-  // Days until a YYYY-MM-DD date, counted in whole days.
-  function daysLeft(date) {
-    if (!date) return null;
-    const [y, m, d] = date.split("-").map(Number);
-    const today = new Date();
-    return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(today.getFullYear(), today.getMonth(), today.getDate())) / 86400000);
-  }
-  function expiryNote(doc) {
-    const n = daysLeft(doc.expires);
-    if (n === null || n > 90) return null;
-    if (n < 0) return el("span", { className: "tag expired", text: "Expired" });
-    return el("span", { className: "tag", text: n === 0 ? "Expires today" : `Expires in ${n} day${n === 1 ? "" : "s"}` });
-  }
-
-  // ---------- Sign in ----------
-
-  function renderSignIn(note) {
-    const box = el("div", { className: "google" });
-    show("signin",
-      el("h1", { text: "Family Vault" }),
-      el("p", { className: "grey", text: "Private family documents" }),
-      note && el("p", { className: "message error", role: "alert", text: note }),
-      note && button("Use another account", () => { Vault.signOut(); Vault.showButton(box); }),
-      box);
-    if (!note) Vault.showButton(box);
-  }
-
-  // Clears everything from memory and the page.
-  function leave(note) {
-    Vault.signOut();
-    data = null; chosen = "all"; query = ""; busy = false;
-    hideOverlay();
-    renderSignIn(note);
-    if (history.state && history.state.sub) history.back();
-  }
-
-  function hideOverlay() {
-    overlay.hidden = true;
-    overlay.replaceChildren();
-    app.inert = false;
-  }
-
-  function needSignIn() {
-    const box = el("div", { className: "google" });
-    overlay.replaceChildren(el("div", { className: "panel", role: "dialog", "aria-modal": "true", "aria-label": "Sign in again" },
-      el("h2", { text: "Sign in again" }),
-      el("p", { text: "Your sign-in has expired. Nothing you typed is lost." }),
-      box,
-      button("Sign out", () => leave(), "link")));
-    overlay.hidden = false;
-    app.inert = true;
-    Vault.showButton(box);
-  }
-
-  async function signedIn() {
-    hideOverlay();
-    show("signin", el("h1", { text: "Family Vault" }), el("p", { text: "Opening the vault…" }));
-    try {
-      await refresh();
-      renderHome();
-    } catch (err) {
-      if (err.code === "cancelled") return;
-      if (err.code === "not_member") return leave(err.message);
-      show("signin",
-        el("h1", { text: "Family Vault" }),
-        el("p", { className: "message error", role: "alert", text: err.message }),
-        button("Try again", signedIn, "primary"),
-        button("Sign out", () => leave()));
-    }
-  }
-
-  // ---------- Home ----------
-
-  function renderHome() {
-    if (!data) return;
-    if (chosen !== "all" && !person(chosen)) chosen = "all";
-
-    const menu = el("details", { className: "menu" }, el("summary", { text: "Menu" }),
-      el("div", {},
-        data.me.role === "owner" && button("Family access", renderMembers),
-        button("Sign out", () => leave())));
-
-    const list = el("div", {});
-    const fill = () => {
-      const words = query.trim().toLowerCase();
-      const docs = data.documents
-        .filter((d) => chosen === "all" || d.personId === chosen)
-        .filter((d) => !words || [d.title, d.type, personName(d.personId), d.notes].join(" ").toLowerCase().includes(words));
-      const due = (d) => { const n = daysLeft(d.expires); return n !== null && n <= 90 ? n : Infinity; };
-      docs.sort((a, b) => (due(a) === due(b) ? a.title.localeCompare(b.title) : due(a) - due(b)));
-
-      if (!docs.length) {
-        const none = !data.documents.some((d) => chosen === "all" || d.personId === chosen);
-        list.replaceChildren(el("div", { className: "empty" },
-          el("p", { text: none ? "No documents yet" : "Nothing matches your search." }),
-          none && button("Add document", () => renderForm(), "primary")));
-        return;
-      }
-      list.replaceChildren(el("ul", { className: "docs" }, docs.map((d) => el("li", {},
-        el("button", { type: "button", className: "row", onclick: () => renderDocument(d.id) },
-          el("strong", { text: d.title }),
-          el("span", { className: "grey", text: `${personName(d.personId)} · ${d.type}` }),
-          expiryNote(d))))));
-    };
-
-    const chip = (id, label) => el("button", {
-      type: "button", text: label, className: "chip", "aria-pressed": String(chosen === id),
-      onclick: () => { chosen = id; renderHome(); },
+function drawDocuments() {
+  const q = $("search").value.trim().toLowerCase();
+  const found = vault.documents
+    .filter((d) => (!chosen || d.personId === chosen) && (!q || [d.title, d.type, d.notes, nameOf(d)].join(" ").toLowerCase().includes(q)))
+    .sort((a, b) => {
+      const x = Math.min(daysLeft(a), 91), y = Math.min(daysLeft(b), 91);
+      return x - y || a.title.localeCompare(b.title);
     });
-    const others = data.people.filter((p) => p.id !== "family");
-
-    show("home",
-      el("header", {}, el("h1", { text: "Family Vault" }),
-        el("div", { className: "actions" }, button("Add document", () => renderForm(), "primary"), menu)),
-      field("Search", el("input", { type: "search", value: query, oninput: (e) => { query = e.target.value; fill(); } })),
-      el("nav", { className: "people", "aria-label": "People" },
-        chip("all", "Everyone"), chip("family", "Whole family"),
-        others.map((p) => chip(p.id, p.name)),
-        button("Add person", () => renderPerson(), "link")),
-      chosen !== "all" && chosen !== "family" && button("Edit person", () => renderPerson(person(chosen)), "link"),
-      list);
-    fill();
+  if (found.length) {
+    $("documents").replaceChildren(...found.map((d) => {
+      const locked = d.locked || person(d.personId)?.locked;
+      return h("button", { type: "button", className: "row", onclick: () => showDocument(d.id) },
+        h("span", {}, h("strong", {}, d.title), h("span", { className: "soft" }, nameOf(d) + (d.type === d.title ? "" : " · " + d.type) + (locked ? " · Locked" : ""))),
+        h("span", { className: expiry(d) ? "bad" : "soft" }, expiry(d) || (d.files.length ? "" : "No file yet")));
+    }));
+    return;
   }
+  $("documents").replaceChildren(h("div", { className: "empty" },
+    q ? h("p", {}, "Nothing matches your search.")
+      : !vault.people.length ? [h("h2", {}, "Start with a person"), h("p", {}, "Add yourself or a family member, then add their documents."), btn("Add person", () => personForm(), "main")]
+        : [h("p", {}, "No documents yet"), btn("Add document", () => documentForm(), "main")]));
+}
 
-  // ---------- Add or edit a person ----------
+function choose(p) {
+  if (!p.canOpen) return note("This book is locked. Only its owner and the vault account can open it.");
+  chosen = chosen === p.id ? "" : p.id;
+  draw();
+}
 
-  function renderPerson(existing) {
-    const name = el("input", { maxLength: 80, value: existing ? existing.name : "", className: "lockable" });
-    const relation = el("input", { maxLength: 40, value: existing ? existing.relation : "", className: "lockable" });
-    const box = message();
-    const hasDocs = existing && data.documents.some((d) => d.personId === existing.id);
+// ---------- Sheets ----------
+let cleanUp = () => {};
+function openSheet(title, ...content) {
+  cleanUp();
+  cleanUp = () => {};
+  $("sheet").replaceChildren(h("div", { className: "sheet" }, h("h2", {}, title), ...content));
+  if (!$("sheet").open) $("sheet").showModal();
+  $("sheet").scrollTop = 0;
+}
+function closeSheet() { if (!busy) $("sheet").close(); }
+$("sheet").addEventListener("cancel", (e) => { if (busy) e.preventDefault(); });
+$("sheet").addEventListener("close", () => { cleanUp(); cleanUp = () => {}; $("sheet").replaceChildren(); });
+$("again").addEventListener("cancel", (e) => e.preventDefault());
 
-    async function save(e) {
-      e.preventDefault();
-      if (busy) return;
-      if (!name.value.trim()) return say(box, "Type a name.", true);
-      lock(true); say(box, "Saving…");
-      try {
-        const result = await Vault.request("savePerson", { id: existing && existing.id, name: name.value, relation: relation.value });
-        await refresh();
-        chosen = result.id;
-        lock(false);
-        goHome();
-      } catch (err) { lock(false); handle(err, box); }
-    }
-
-    async function remove() {
-      if (busy || !confirm(`Delete ${existing.name}? Their name is removed from the vault. ${BIN}`)) return;
-      lock(true); say(box, "Deleting…");
-      try {
-        await Vault.request("deletePerson", { id: existing.id });
-        await refresh();
-        chosen = "all";
-        lock(false);
-        goHome();
-      } catch (err) { lock(false); handle(err, box); }
-    }
-
-    const save_ = el("button", { type: "submit", text: "Save", className: "primary" });
-    save_.dataset.write = "1";
-    show("person",
-      el("h1", { text: existing ? "Edit person" : "Add person" }),
-      el("form", { onsubmit: save, oninput: () => { dirty = true; }, noValidate: true },
-        field("Name", name), field("Relation (optional)", relation),
-        box,
-        el("div", { className: "actions" }, save_, button("Cancel", () => { if (mayLeave()) goHome(); }, "lockable"))),
-      existing && el("section", {},
-        hasDocs
-          ? el("p", { className: "grey", text: "To delete this person, first move or delete their documents." })
-          : writeButton("Delete person", remove, "danger")));
-  }
-
-  // ---------- Add or edit a document ----------
-
-  const readBase64 = (blob) => new Promise((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => resolve(String(r.result).split(",")[1] || "");
-    r.onerror = () => reject(new Error("read"));
-    r.readAsDataURL(blob);
+function sure(message, yes) {
+  return new Promise((resolve) => {
+    const box = $("confirm");
+    let answer = false;
+    box.replaceChildren(h("div", { className: "sheet" }, h("p", {}, message), h("div", { className: "actions" },
+      btn(yes, () => { answer = true; box.close(); }, "main"), btn("Cancel", () => box.close()))));
+    box.addEventListener("close", () => resolve(answer), { once: true });
+    box.showModal();
   });
+}
 
-  function fileName(name) {
-    name = name.trim() || "file";
-    if (name.length <= 150) return name;
-    const dot = name.lastIndexOf(".");
-    const ext = dot > 0 ? name.slice(dot).slice(0, 10) : "";
-    return name.slice(0, 150 - ext.length).trim() + ext;
+const errorLine = () => h("p", { className: "bad", role: "alert", hidden: true });
+function showError(line, text) {
+  line.textContent = text;
+  line.hidden = !text;
+  if (text) line.scrollIntoView({ block: "nearest" });
+}
+
+// Runs one save at a time, with the pressed button showing what is happening.
+async function work(button, label, line, job) {
+  if (busy) return;
+  busy = true;
+  const before = button.textContent;
+  button.disabled = true;
+  button.textContent = label;
+  if (line) showError(line, "");
+  try {
+    await job((text) => { button.textContent = text; });
+  } catch (e) {
+    if (line?.isConnected) showError(line, e.message); else note(e.message);
+  } finally {
+    busy = false;
+    button.disabled = false;
+    if (button.textContent !== before && button.isConnected && !button.dataset.live) button.textContent = before;
   }
+}
 
-  // Checks a chosen file. HEIC photos are turned into JPG where the browser can read them.
-  async function prepare(file) {
-    const ext = (file.name.split(".").pop() || "").toLowerCase();
-    let mime = file.type || { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp", pdf: "application/pdf" }[ext] || "";
-    let blob = file, name = file.name;
-    if (/^image\/hei[cf]/.test(mime) || ext === "heic" || ext === "heif") {
-      try {
-        const picture = await createImageBitmap(file);
-        const canvas = el("canvas", { width: picture.width, height: picture.height });
-        canvas.getContext("2d").drawImage(picture, 0, 0);
-        picture.close();
-        blob = await new Promise((done) => canvas.toBlob(done, "image/jpeg", 0.95));
-        if (!blob) throw new Error("convert");
-        mime = "image/jpeg";
-        name = name.replace(/\.hei[cf]$/i, "") + ".jpg";
-      } catch {
-        throw new Error(`${file.name}: this browser cannot read HEIC photos. Save it as a JPG and choose it again.`);
-      }
-    }
-    if (!EXT[mime]) throw new Error(`${file.name}: use a JPG, PNG, WebP or PDF file.`);
-    if (!blob.size) throw new Error(`${file.name}: this file is empty.`);
-    if (blob.size > MAX) throw new Error(`${file.name}: this file is over 10 MB. Each file must be 10 MB or smaller.`);
-    return { blob, mime, name: fileName(name), size: blob.size, error: "" };
-  }
-
-  const DETAILS = ["personId", "type", "title", "number", "issued", "expires", "notes"];
-  const sameDetails = (a, b) => DETAILS.every((k) => a[k] === b[k]);
-
-  function renderForm(existing) {
-    let doc = existing || null;                 // latest copy from the server
-    let saved = existing || null;               // the details that updatedAt belongs to
-    let updatedAt = existing ? existing.updatedAt : "";
-    let pending = [];                           // files waiting to upload
-    let removing = [];                          // ids of files to remove on save
-    let titleTouched = !!existing;
-
-    const owner = el("select", { className: "lockable" },
-      el("option", { value: "", text: "Choose a person" }),
-      data.people.map((p) => el("option", { value: p.id, text: p.name })));
-    const type = el("select", { className: "lockable" },
-      el("option", { value: "", text: "Choose a type" }),
-      TYPES.map((t) => el("option", { value: t, text: t })));
-    const title = el("input", { maxLength: 120, className: "lockable", oninput: () => { titleTouched = !!title.value; } });
-    const picker = el("input", { type: "file", multiple: true, accept: "image/*,application/pdf", className: "lockable" });
-    const number = el("input", { maxLength: 80, className: "lockable", autocomplete: "off" });
-    const issued = el("input", { type: "date", className: "lockable" });
-    const expires = el("input", { type: "date", className: "lockable" });
-    const notes = el("textarea", { maxLength: 2000, rows: 4, className: "lockable" });
-    const inputs = { personId: owner, type, title, number, issued, expires, notes };
-
-    const fileList = el("ul", { className: "files" });
-    const fileError = message();
-    const box = message();
-    const extra = el("div", {});
-
-    function setValues(d) {
-      if (d.type && !TYPES.includes(d.type)) type.append(el("option", { value: d.type, text: d.type }));
-      for (const key of DETAILS) inputs[key].value = d[key] || "";
-    }
-    if (existing) setValues(existing);
-    else owner.value = chosen === "all" ? "" : chosen;
-
-    type.addEventListener("change", () => { if (!titleTouched) title.value = type.value === "Other" ? "" : type.value; });
-
-    function drawFiles() {
-      const kept = (doc ? doc.files : []).filter((f) => !removing.includes(f.id));
-      fileList.replaceChildren(
-        ...kept.map((f) => el("li", {}, el("span", { text: f.name }),
-          writeButton("Remove", () => {
-            if (!confirm(`Remove ${f.name} when you save? ${BIN}`)) return;
-            removing.push(f.id); dirty = true; drawFiles();
-          }, "danger"))),
-        ...pending.map((item) => el("li", {},
-          el("span", {}, el("span", { text: item.name }),
-            el("small", { className: item.error ? "error" : "grey", text: item.error ? `Did not upload. ${item.error}` : "Not uploaded yet" })),
-          item.error && writeButton("Try again", () => retry(item)),
-          writeButton("Remove", () => { pending = pending.filter((p) => p !== item); drawFiles(); }))));
-      if (busy) lock(true);
-    }
-
-    picker.addEventListener("change", async () => {
-      const problems = [];
-      for (const file of [...picker.files]) {
-        try { pending.push(await prepare(file)); } catch (err) { problems.push(err.message); }
-      }
-      picker.value = "";
-      dirty = true;
-      say(fileError, problems.join(" "), true);
-      drawFiles();
-    });
-
-    function adopt(latest) {
-      doc = latest;
-      upsert(latest);
-      // Only take the new time stamp if nobody else changed the details meanwhile.
-      if (sameDetails(latest, saved)) updatedAt = latest.updatedAt;
-    }
-
-    // After a failed upload, look on the server before sending the file again.
-    async function arrived(item) {
-      if (!item.known) return false;
-      await refresh();
-      const latest = data.documents.find((d) => d.id === doc.id);
-      if (!latest || !latest.files.some((f) => !item.known.includes(f.id) && f.name === item.name && f.size === item.size)) return false;
-      adopt(latest);
-      return true;
-    }
-
-    async function upload(item, label) {
-      say(box, label);
-      try {
-        const base64 = await readBase64(item.blob);
-        item.known = doc.files.map((f) => f.id);
-        adopt(await Vault.request("addFile", { id: doc.id, name: item.name, mime: item.mime, base64 }));
-      } catch (err) {
-        if (err.code === "cancelled" || err.code === "not_member") throw err;
-        let there = false;
-        try { there = await arrived(item); } catch (e) { if (e.code === "cancelled" || e.code === "not_member") throw e; }
-        if (!there) {
-          item.error = err.code ? err.message : "The file could not be read. Remove it and choose it again.";
-          return;
-        }
-      }
-      pending = pending.filter((p) => p !== item);
-    }
-
-    function finish() {
-      const failed = pending.filter((p) => p.error);
-      lock(false);
-      drawFiles();
-      if (failed.length || pending.length || removing.length) {
-        say(box, `The details are saved, but ${failed.map((f) => f.name).join(", ") || "some changes"} did not finish.`, true);
-        extra.replaceChildren(button("Open the document without it", () => {
-          if (confirm("Leave the unfinished file behind?")) { dirty = false; renderDocument(doc.id); }
-        }, "lockable"));
-        return;
-      }
-      dirty = false;
-      renderDocument(doc.id);
-    }
-
-    async function retry(item) {
-      if (busy) return;
-      lock(true);
-      try {
-        say(box, "Checking whether the file arrived…");
-        if (await arrived(item)) pending = pending.filter((p) => p !== item);
-        else { item.error = ""; await upload(item, `Uploading ${item.name}`); }
-        finish();
-      } catch (err) { lock(false); drawFiles(); handle(err, box); }
-    }
-
-    async function loadLatest() {
-      if (busy || !confirm("Replace what you typed with the latest version?")) return;
-      lock(true); say(box, "Loading the latest version…");
-      try {
-        await refresh();
-        const latest = data.documents.find((d) => d.id === doc.id);
-        lock(false);
-        if (!latest) return say(box, "Someone else deleted this document.", true);
-        doc = saved = latest;
-        updatedAt = latest.updatedAt;
-        removing = [];
-        setValues(latest);
-        extra.replaceChildren();
-        drawFiles();
-        say(box, "This is the latest version. Make your changes again and save.");
-      } catch (err) { lock(false); handle(err, box); }
-    }
-
-    async function save(e) {
+// ---------- People ----------
+function personForm(p) {
+  const error = errorLine();
+  const name = h("input", { id: "person-name", maxLength: 80, required: true, autocomplete: "off", value: p?.name || "" });
+  const relation = h("select", { id: "person-relation" }, options(RELATIONS, p?.relation));
+  const save = h("button", { className: "main" }, "Save");
+  const remove = p && btn("Delete person", async () => {
+    if (!await sure(`Delete ${p.name}? Only a person with no documents can be deleted.`, "Delete")) return;
+    work(remove, "Deleting…", error, async () => { await Api.call("deletePerson", { id: p.id }); await refresh(); $("sheet").close(); note("Person deleted."); });
+  }, "danger");
+  openSheet(p ? "Edit person" : "Add person",
+    h("form", { onsubmit: (e) => {
       e.preventDefault();
-      if (busy) return;
-      const kept = (doc ? doc.files : []).filter((f) => !removing.includes(f.id));
-      if (!owner.value) return say(box, "Choose who this belongs to.", true);
-      if (!type.value) return say(box, "Choose a type.", true);
-      if (!title.value.trim()) return say(box, "Type a title.", true);
-      if (!kept.length && !pending.length) return say(box, "Choose at least one photo or PDF.", true);
+      work(save, "Saving…", error, async () => {
+        const saved = await Api.call("savePerson", { id: p?.id, name: name.value, relation: relation.value });
+        await refresh();
+        if (person(saved.id)?.canOpen) { chosen = saved.id; draw(); }
+        $("sheet").close();
+        note("Saved.");
+      });
+    } }, h("label", {}, "Name", name), h("label", {}, "Relation", relation), error,
+    h("div", { className: "actions" }, save, btn("Cancel", closeSheet), remove)));
+}
 
-      const details = {};
-      for (const key of DETAILS) details[key] = inputs[key].value;
-      if (doc) Object.assign(details, { id: doc.id, updatedAt });
+async function lockBook() {
+  const p = person(chosen);
+  if (!p) return;
+  const others = "All members will be able to see the documents in it that are not locked one by one.";
+  if (p.locked && !await sure(`Unlock this book? ${others}`, "Unlock")) return;
+  if (!p.locked && !await sure("Lock this book? Other family members will see only the name and \"Locked\". The vault account can still open it.", "Lock")) return;
+  $("lock-book").dataset.live = "1"; // draw() sets the new text
+  await work($("lock-book"), p.locked ? "Unlocking…" : "Locking…", null, async () => {
+    await Api.call("setLock", { kind: "person", id: p.id, locked: !p.locked });
+    await refresh();
+    note(p.locked ? "Book unlocked." : "Book locked.");
+  });
+  draw();
+}
 
-      lock(true); extra.replaceChildren(); say(box, "Saving details…");
-      try {
-        const result = await Vault.request("saveDocument", details);
-        doc = saved = result;
-        updatedAt = result.updatedAt;
-        upsert(result);
+// ---------- Add or edit a document ----------
+async function prepare(file) {
+  if (/hei[cf]/i.test(file.type + file.name)) {
+    try { // iPhone photos: convert where this browser can read them
+      const picture = await createImageBitmap(file);
+      const canvas = h("canvas", { width: picture.width, height: picture.height });
+      canvas.getContext("2d").drawImage(picture, 0, 0);
+      const blob = await new Promise((done) => canvas.toBlob(done, "image/jpeg", 0.95));
+      file = new File([blob], file.name.replace(/\.\w+$/, "") + ".jpg", { type: "image/jpeg" });
+    } catch { throw new Error(`${file.name} is an iPhone HEIC photo that this browser cannot read. Save it as JPG and add it again.`); }
+  }
+  if (!EXTENSION[file.type]) throw new Error(`${file.name} was not added. Use a JPG, PNG, WebP or PDF file.`);
+  if (file.size > MAX_BYTES) throw new Error(`${file.name} was not added. It is larger than 10 MB.`);
+  return file;
+}
+function toBase64(file) {
+  return new Promise((done, failed) => {
+    const reader = new FileReader();
+    reader.onload = () => done(reader.result.split(",")[1]);
+    reader.onerror = () => failed(new Error(`${file.name} could not be read. Choose it again.`));
+    reader.readAsDataURL(file);
+  });
+}
 
-        const queue = [...pending];
-        for (let i = 0; i < queue.length; i++) {
-          queue[i].error = "";
-          await upload(queue[i], `Uploading ${i + 1} of ${queue.length}`);
-        }
-        // Files are removed only after every new one has arrived.
-        if (!pending.length) {
-          for (const fileId of [...removing]) {
-            say(box, "Removing a file…");
-            try {
-              adopt(await Vault.request("removeFile", { id: doc.id, fileId }));
-            } catch (err) {
-              if (err.code !== "not_found") throw err;
-            }
-            removing = removing.filter((id) => id !== fileId);
-          }
-          await refresh();
-        }
-        finish();
-      } catch (err) {
-        lock(false);
-        drawFiles();
-        if (err.code === "conflict") {
-          say(box, "Someone else changed this document, so yours was not saved. What you typed is still here.", true);
-          extra.replaceChildren(button("Load the latest version", loadLatest, "lockable"));
-        } else if (err.code === "network" && !doc) {
-          say(box, `${err.message} Before trying again, check the list in case it was already saved.`, true);
-        } else handle(err, box);
-      }
+function documentForm(start) {
+  const books = vault.people.filter((p) => p.canOpen);
+  if (!books.length) return personForm();
+  let doc = start || null; // filled in once the server has saved it
+  let fresh = []; // files chosen but not yet uploaded
+  let removed = []; // files to remove when Save is pressed
+  const first = start?.personId || chosen || (books.find((p) => p.mine) || books[0]).id;
+  const error = errorLine();
+  const field = (id, props) => h("input", { id, autocomplete: "off", ...props });
+  const who = h("select", { id: "doc-person" }, books.map((p) => h("option", { value: p.id, selected: p.id === first }, p.name)));
+  const type = h("select", { id: "doc-type" }, options(TYPES, start?.type || TYPES[0]));
+  const title = field("doc-title", { maxLength: 120, required: true, value: start?.title || TYPES[0] });
+  const number = field("doc-number", { maxLength: 80, value: start?.number || "" });
+  const issued = field("doc-issued", { type: "date", value: start?.issued || "" });
+  const expires = field("doc-expires", { type: "date", value: start?.expires || "" });
+  const notes = h("textarea", { id: "doc-notes", rows: 2, maxLength: 2000, value: start?.notes || "", placeholder: "Such as where the original is kept" });
+  const lock = field("doc-lock", { type: "checkbox" });
+  const lockLabel = h("label", { className: "check" }, lock, h("div", {}, "Lock this document", h("span", { className: "soft" }, HOUSE_RULE)));
+  const picker = field("doc-files", { type: "file", multiple: true, accept: "image/*,application/pdf" });
+  const list = h("div", { className: "files" });
+  const latest = btn("Load the latest version", () => work(latest, "Loading…", error, async () => {
+    await refresh();
+    const now = vault.documents.find((d) => d.id === doc.id);
+    if (!now) throw new Error("This document was deleted or locked.");
+    busy = false;
+    documentForm(now);
+  }));
+  latest.hidden = true;
+  const save = h("button", { className: "main" }, "Save");
+
+  let autoTitle = title.value === type.value;
+  title.addEventListener("input", () => { autoTitle = title.value === type.value; });
+  type.addEventListener("change", () => { if (autoTitle || !title.value.trim()) { title.value = type.value; autoTitle = true; } });
+  const drawLock = () => { lockLabel.hidden = !!doc || !person(who.value)?.canLock; };
+  who.addEventListener("change", drawLock);
+
+  function drawFiles() {
+    const row = (f, drop) => h("div", {}, h("span", {}, `${f.name} (${size(f.size)})`), btn("Remove", () => { if (!busy) { drop(); drawFiles(); } }));
+    list.replaceChildren(
+      ...(doc?.files || []).filter((f) => !removed.includes(f.id)).map((f) => row(f, () => removed.push(f.id))),
+      ...fresh.map((f) => row(f, () => { fresh = fresh.filter((x) => x !== f); })));
+  }
+  picker.addEventListener("change", async () => {
+    const files = [...picker.files];
+    picker.value = "";
+    showError(error, "");
+    for (const file of files) {
+      try { fresh.push(await prepare(file)); } catch (e) { showError(error, e.message); }
     }
-
-    const submit = el("button", { type: "submit", text: "Save", className: "primary" });
-    submit.dataset.write = "1";
     drawFiles();
-    show("form",
-      el("h1", { text: existing ? "Edit document" : "Add document" }),
-      el("form", { onsubmit: save, oninput: () => { dirty = true; }, noValidate: true },
-        field("Belongs to", owner),
-        field("Type", type),
-        field("Title", title),
-        field("Photos or PDF", picker, "Choose several at once, such as front and back. Up to 10 MB each."),
-        fileList, fileError,
-        field("Number (optional)", number),
-        field("Issued on (optional)", issued),
-        field("Expires on (optional)", expires),
-        field("Notes (optional)", notes),
-        box, extra,
-        el("div", { className: "actions" }, submit,
-          button("Cancel", () => { if (mayLeave()) { if (doc) renderDocument(doc.id); else goHome(); } }, "lockable"))));
-  }
-
-  // ---------- One document ----------
-
-  function downloadName(doc, file, index) {
-    const clean = (s) => s.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ").trim();
-    return `${clean(personName(doc.personId))} - ${clean(doc.title)} - ${index + 1}.${EXT[file.mime] || "bin"}`;
-  }
-
-  function renderDocument(id) {
-    const doc = data.documents.find((d) => d.id === id);
-    if (!doc) return goHome();
-    const urls = [];
-    let closed = false;
-    const box = message();
-    const files = el("section", { className: "views" });
-
-    async function load(file, index, holder) {
-      holder.replaceChildren(el("p", { className: "grey", role: "status", text: `Loading file ${index + 1} of ${doc.files.length}…` }));
-      try {
-        const got = await Vault.request("getFile", { id: doc.id, fileId: file.id });
-        if (closed) return;
-        const bytes = Uint8Array.from(atob(got.base64), (c) => c.charCodeAt(0));
-        const url = URL.createObjectURL(new Blob([bytes], { type: got.mime }));
-        urls.push(url);
-        const isPdf = got.mime === "application/pdf";
-        holder.replaceChildren(
-          isPdf ? el("p", { text: `PDF: ${file.name}` }) : el("img", { src: url, alt: `${doc.title}, file ${index + 1}` }),
-          el("div", { className: "actions" },
-            // Chrome shows a blob PDF in a new tab. Phones without a viewer download it instead.
-            isPdf && el("a", { className: "button", href: url, target: "_blank", rel: "noopener", text: "Open" }),
-            el("a", { className: "button", href: url, download: downloadName(doc, file, index), text: "Download" })));
-      } catch (err) {
-        if (closed || err.code === "cancelled") return;
-        if (err.code === "not_member") return leave(err.message);
-        holder.replaceChildren(
-          el("p", { className: "message error", text: `${file.name} did not load. ${err.message}` }),
-          button("Try again", () => load(file, index, holder)));
-      }
-    }
-
-    function numberRow() {
-      const hidden = doc.number.length > 4 ? "•••• " + doc.number.slice(-4) : "••••";
-      const value = el("span", { className: "value", text: hidden });
-      const toggle = button("Show", () => {
-        const showing = toggle.textContent === "Hide";
-        value.textContent = showing ? hidden : doc.number;
-        toggle.textContent = showing ? "Show" : "Hide";
-      });
-      const copy = button("Copy", async () => {
-        try { await navigator.clipboard.writeText(doc.number); say(box, "Number copied."); }
-        catch { say(box, "Could not copy. Press Show and copy it by hand.", true); }
-      });
-      return el("div", { className: "detail" }, el("span", { className: "grey", text: "Number" }), value,
-        el("div", { className: "actions" }, toggle, copy));
-    }
-    const detail = (label, value) => value && el("div", { className: "detail" },
-      el("span", { className: "grey", text: label }), el("span", { className: "value", text: value }));
-
-    async function remove() {
-      if (busy || !confirm(`Delete "${doc.title}" and all its files? ${BIN}`)) return;
-      lock(true); say(box, "Deleting…");
-      try {
-        await Vault.request("deleteDocument", { id: doc.id });
-        data.documents = data.documents.filter((d) => d.id !== doc.id);
-        lock(false);
-        goHome();
-      } catch (err) { lock(false); handle(err, box); }
-    }
-
-    show("document",
-      button("Back", goHome, "link"),
-      el("h1", { text: doc.title }),
-      el("p", { className: "grey" }, `${personName(doc.personId)} · ${doc.type} `, expiryNote(doc)),
-      files,
-      doc.number && numberRow(),
-      detail("Issued on", niceDate(doc.issued)),
-      detail("Expires on", niceDate(doc.expires)),
-      detail("Notes", doc.notes),
-      el("p", { className: "grey", text: `Last updated by ${doc.updatedBy} on ${niceDate(doc.updatedAt)}` }),
-      box,
-      el("div", { className: "actions" },
-        writeButton("Edit", () => renderForm(doc), "primary"),
-        writeButton("Delete", remove, "danger")));
-    cleanup = () => { closed = true; urls.forEach((u) => URL.revokeObjectURL(u)); };
-
-    const holders = doc.files.map(() => el("div", { className: "view" }));
-    files.append(...holders);
-    if (!doc.files.length) files.append(el("p", { className: "grey", text: "No files yet. Press Edit to add one." }));
-    (async () => {
-      for (let i = 0; i < doc.files.length && !closed; i++) await load(doc.files[i], i, holders[i]);
-    })();
-  }
-
-  // ---------- Family access (owner only) ----------
-
-  function renderMembers() {
-    if (data.me.role !== "owner") return;
-    const box = message();
-    const list = el("ul", { className: "files" });
-    const email = el("input", { type: "email", maxLength: 120, className: "lockable", autocomplete: "off" });
-
-    async function change(action, address, working) {
-      lock(true); say(box, working);
-      try {
-        await Vault.request(action, { email: address });
-        await refresh();
-        lock(false);
-        email.value = "";
-        dirty = false;
-        draw();
-        say(box, action === "addMember" ? "Added. Now send them the link." : "Removed.");
-      } catch (err) { lock(false); handle(err, box); }
-    }
-
-    function draw() {
-      list.replaceChildren(...data.members.map((m) => el("li", {},
-        el("span", {}, el("span", { text: m.email }), m.role === "owner" && el("small", { className: "grey", text: "Owner" })),
-        m.role !== "owner" && writeButton("Remove", () => {
-          if (!busy && confirm(`Remove ${m.email}? They will no longer see the vault. Documents they added stay.`)) change("removeMember", m.email, "Removing…");
-        }, "danger"))));
-    }
-
-    const add = el("button", { type: "submit", text: "Add", className: "primary" });
-    add.dataset.write = "1";
-    draw();
-    show("members",
-      button("Back", () => { if (mayLeave()) goHome(); }, "link"),
-      el("h1", { text: "Family access" }),
-      el("p", { text: "Members can see, add, change and delete every document." }),
-      list,
-      el("form", {
-        noValidate: true,
-        oninput: () => { dirty = !!email.value; },
-        onsubmit: (e) => {
-          e.preventDefault();
-          if (busy) return;
-          if (!email.value.trim()) return say(box, "Type a Gmail address.", true);
-          change("addMember", email.value.trim(), "Adding…");
-        },
-      }, field("Gmail address", email), add),
-      box,
-      button("Copy link", async () => {
-        const link = location.origin + location.pathname;
-        try { await navigator.clipboard.writeText(link); say(box, "Link copied."); }
-        catch { say(box, `Could not copy. The link is ${link}`, true); }
-      }));
-  }
-
-  // ---------- Start ----------
-
-  window.addEventListener("load", () => {
-    const problem = !CONFIG.CLIENT_ID || !CONFIG.API_URL ? "Family Vault is not set up yet."
-      : !window.google ? "Google sign-in did not load. Check your internet connection and reload the page." : "";
-    if (problem) return show("signin", el("h1", { text: "Family Vault" }), el("p", { text: problem }));
-    Vault.start({ signedIn, needSignIn });
-    renderSignIn();
   });
-})();
+
+  async function upload(file) {
+    const known = new Set(doc.files.map((f) => f.id));
+    try {
+      doc = await Api.call("addFile", { id: doc.id, name: file.name, mime: file.type, base64: await toBase64(file) });
+    } catch (e) {
+      // After a lost connection the file may have arrived anyway, so look before asking to try again.
+      let arrived = false;
+      if (e.code === "network" || e.code === "server_error") {
+        try {
+          vault = await Api.call("list");
+          const now = vault.documents.find((d) => d.id === doc.id);
+          if (now) { doc = now; arrived = now.files.some((f) => !known.has(f.id) && f.name === file.name && f.size === file.size); }
+        } catch { /* still offline */ }
+      }
+      if (!arrived) throw new Error(`${file.name} was not uploaded. ${e.message} The details are saved. Press Try again to upload what is left.`);
+    }
+    fresh = fresh.filter((f) => f !== file);
+  }
+
+  async function submit(tell) {
+    const left = (doc?.files || []).filter((f) => !removed.includes(f.id)).length + fresh.length;
+    if (!left) throw new Error("Add at least one photo or PDF.");
+    try {
+      doc = await Api.call("saveDocument", {
+        id: doc?.id, updatedAt: doc?.updatedAt, personId: who.value, type: type.value, title: title.value, number: number.value,
+        issued: issued.value, expires: expires.value, notes: notes.value, locked: !doc && !lockLabel.hidden && lock.checked,
+      });
+      const total = fresh.length;
+      let n = 0;
+      for (const file of [...fresh]) { tell(`Uploading ${++n} of ${total}…`); await upload(file); }
+      for (const id of [...removed]) {
+        tell("Removing old files…");
+        doc = await Api.call("removeFile", { id: doc.id, fileId: id });
+        removed = removed.filter((x) => x !== id);
+      }
+    } catch (e) {
+      if (e.code === "conflict") { latest.hidden = false; throw new Error("Someone else changed this document while you were editing. What you typed is still here. Copy anything you need, then load the latest version."); }
+      throw e;
+    } finally {
+      if (doc) { drawLock(); keep(doc); drawFiles(); }
+    }
+    if (chosen) { chosen = doc.personId; draw(); }
+    $("sheet").close();
+    note(doc.title + " saved.");
+  }
+
+  openSheet(start ? "Edit document" : "Add document", h("form", { onsubmit: async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    let failed = false;
+    const inputs = [...form.elements].filter((x) => x !== save && !x.disabled);
+    const saving = work(save, "Saving…", error, async (tell) => { try { await submit(tell); } catch (x) { failed = true; throw x; } });
+    inputs.forEach((x) => { x.disabled = true; });
+    await saving;
+    inputs.forEach((x) => { x.disabled = false; });
+    if (failed) save.textContent = doc && fresh.length ? "Try again" : "Save";
+  } },
+  h("label", {}, "Belongs to", who), h("label", {}, "Type", type), h("label", {}, "Title", title),
+  h("label", {}, "Photos or PDF", picker), h("p", { className: "soft" }, "Add front and back together. Up to 10 MB each."), list,
+  h("label", {}, "Number (optional)", number),
+  h("div", { className: "two" }, h("label", {}, "Issued on (optional)", issued), h("label", {}, "Expires on (optional)", expires)),
+  h("label", {}, "Notes (optional)", notes), lockLabel, error,
+  h("div", { className: "actions" }, save, latest, btn("Cancel", closeSheet))));
+  drawLock();
+  drawFiles();
+}
+
+// ---------- One document ----------
+const plain = (s) => s.replace(/[\\/:*?"<>|\x00-\x1f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "file";
+const fileName = (doc, i) => `${plain(nameOf(doc))} - ${plain(doc.title)}${doc.files.length > 1 ? " - " + (i + 1) : ""}.${EXTENSION[doc.files[i].mime] || "bin"}`;
+
+function showDocument(id) {
+  const doc = vault.documents.find((d) => d.id === id);
+  const book = doc && person(doc.personId);
+  if (!doc) return;
+  const error = errorLine();
+  const masked = doc.number.length > 4 ? "•".repeat(doc.number.length - 4) + doc.number.slice(-4) : "••••";
+  const number = h("span", {}, masked + " ");
+  const reveal = btn("Show", () => { number.textContent = doc.number + " "; reveal.hidden = true; });
+  const copy = btn("Copy", async () => {
+    try { await navigator.clipboard.writeText(doc.number); note("Number copied."); } catch { note("Copy was blocked. Press Show and copy it by hand."); }
+  });
+  const line = (name, value) => (value ? [h("dt", {}, name), h("dd", {}, value)] : []);
+  const shots = doc.files.map((f) => h("div", { className: "shot" }, h("p", {}, `${f.name} (${size(f.size)})`), h("p", { className: "soft", role: "status" }, "Loading…")));
+  const lock = book?.canLock && btn(doc.locked ? "Unlock" : "Lock", async () => {
+    if (doc.locked && !await sure(book.locked ? "Remove the lock on this document? Your book is still locked, so it stays hidden from other members." : "Unlock this document? All members will be able to see it.", "Unlock")) return;
+    work(lock, "Saving…", error, async () => {
+      await Api.call("setLock", { kind: "document", id, locked: !doc.locked });
+      await refresh();
+      $("sheet").close();
+      note(doc.locked ? "Document unlocked." : "Document locked. " + HOUSE_RULE);
+    });
+  });
+  const remove = btn("Delete", async () => {
+    if (!await sure(`Delete ${doc.title}? Deleted files stay in the owner's Google Drive bin for 30 days.`, "Delete")) return;
+    work(remove, "Deleting…", error, async () => {
+      await Api.call("deleteDocument", { id });
+      vault.documents = vault.documents.filter((d) => d.id !== id);
+      draw();
+      $("sheet").close();
+      note("Document deleted.");
+    });
+  }, "danger");
+
+  openSheet(doc.title, h("div", {}, btn("Close", closeSheet)), ...shots,
+    h("dl", {}, line("Belongs to", nameOf(doc)), line("Type", doc.type),
+      doc.number && line("Number", h("span", {}, number, reveal, " ", copy)),
+      line("Issued", doc.issued && nice(doc.issued)), line("Expires", doc.expires && nice(doc.expires)), line("Notes", doc.notes),
+      line("Lock", doc.locked || book?.locked ? "Locked. " + HOUSE_RULE : ""),
+      line("Updated", `${new Date(doc.updatedAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })} by ${doc.updatedBy}`)),
+    doc.locked && h("p", { className: "soft" }, "Unlock this document before moving it to another book."),
+    error, h("div", { className: "actions" }, btn("Edit", () => { if (!busy) documentForm(doc); }), lock, remove));
+
+  const urls = [];
+  let open = true;
+  cleanUp = () => { open = false; urls.forEach((u) => URL.revokeObjectURL(u)); };
+  async function load(i) {
+    const box = shots[i];
+    try {
+      const file = await Api.call("getFile", { id, fileId: doc.files[i].id });
+      if (!open) return;
+      const raw = atob(file.base64);
+      const bytes = new Uint8Array(raw.length);
+      for (let k = 0; k < raw.length; k++) bytes[k] = raw.charCodeAt(k);
+      const url = URL.createObjectURL(new Blob([bytes], { type: EXTENSION[file.mime] ? file.mime : "application/octet-stream" }));
+      urls.push(url);
+      const image = file.mime.startsWith("image/");
+      box.lastChild.remove();
+      if (image) box.prepend(h("img", { alt: `${doc.title}, file ${i + 1}`, src: url }));
+      box.append(h("div", { className: "actions" },
+        h("a", { className: "button main", href: url, download: fileName(doc, i) }, "Download"),
+        !image && h("a", { className: "button", href: url, target: "_blank", rel: "noopener" }, "Open")));
+    } catch (e) {
+      if (open) box.lastChild.replaceWith(h("div", {}, h("p", { className: "bad" }, e.message), btn("Try again", (ev) => { ev.target.parentNode.replaceWith(h("p", { className: "soft" }, "Loading…")); load(i); })));
+    }
+  }
+  (async () => { for (let i = 0; i < shots.length && open; i++) await load(i); })();
+}
+
+// ---------- Family access ----------
+function familyAccess(invited) {
+  const error = errorLine();
+  const link = location.origin + location.pathname;
+  const copy = async (text) => { try { await navigator.clipboard.writeText(text); note("Copied."); } catch { note("Copy was blocked. Select the text and copy it by hand."); } };
+  const bookOf = (email) => vault.people.find((p) => p.memberEmail === email);
+  const choices = (email) => vault.people.filter((p) => !p.memberEmail || p.memberEmail === email);
+
+  async function give(email, id) { // each member has at most one book
+    const now = bookOf(email);
+    if (now && now.id !== id) await Api.call("linkBook", { id: now.id, email: "" });
+    if (id) await Api.call("linkBook", { id, email });
+  }
+  const lockedWarning = (id) => { const p = person(id); return !p?.locked || sure(`${p.name}'s book is locked. This member will be able to open it. Continue?`, "Continue"); };
+
+  const rows = vault.members.map((m) => {
+    const mine = bookOf(m.email);
+    const pick = h("select", { "aria-label": "Book for " + m.email }, h("option", { value: "" }, "No book"), choices(m.email).map((p) => h("option", { value: p.id, selected: p.id === mine?.id }, p.name)));
+    const change = btn("Save book", async () => {
+      if (pick.value === (mine?.id || "") || !await lockedWarning(pick.value)) return;
+      work(change, "Saving…", error, async () => { try { await give(m.email, pick.value); } finally { await refresh(); } busy = false; familyAccess(); note("Saved."); });
+    });
+    const remove = btn("Remove", async () => {
+      if (!await sure(`Remove ${m.email}? They lose access at once. Their documents stay in the vault, and a locked book stays locked.`, "Remove")) return;
+      work(remove, "Removing…", error, async () => { await Api.call("removeMember", { email: m.email }); await refresh(); busy = false; familyAccess(); note("Member removed."); });
+    }, "danger");
+    return h("div", { className: "member" }, h("span", {}, m.email, m.role === "owner" && h("span", { className: "soft" }, " (vault account)")), m.role !== "owner" && [pick, h("div", { className: "actions" }, change, remove)]);
+  });
+
+  const email = h("input", { id: "invite-email", type: "email", required: true, maxLength: 120, autocomplete: "off", placeholder: "name@gmail.com" });
+  const name = h("input", { id: "invite-name", maxLength: 80, autocomplete: "off" });
+  const relation = h("select", { id: "invite-relation" }, options(RELATIONS, "Brother"));
+  const pick = h("select", { id: "invite-book" }, h("option", { value: "new" }, "Make a new book"), vault.people.filter((p) => !p.memberEmail).map((p) => h("option", { value: p.id }, p.name)));
+  const newBook = h("div", { className: "two" }, h("label", {}, "Name on the book", name), h("label", {}, "Relation", relation));
+  pick.addEventListener("change", () => { newBook.hidden = pick.value !== "new"; });
+  const invite = h("button", { className: "main" }, "Invite");
+  const message = invited && `Open this link and sign in with ${invited}. Your book is ready, and you can lock it.\n${link}`;
+
+  openSheet("Family access",
+    h("div", { className: "actions" }, btn("Close", closeSheet), btn("Copy link", () => copy(link))),
+    h("p", {}, "Members can see, add, change and delete every document that is not locked."),
+    message && h("div", { className: "shot" }, h("p", {}, "Invited. The vault does not send messages, so send this yourself:"), h("p", { style: "white-space:pre-wrap" }, message), btn("Copy message", () => copy(message), "main")),
+    h("div", {}, rows),
+    h("form", { onsubmit: async (e) => {
+      e.preventDefault();
+      if (busy) return;
+      const address = email.value.trim().toLowerCase();
+      if (pick.value === "new" && !name.value.trim()) return showError(error, "Enter a name for the new book.");
+      if (pick.value !== "new" && !await lockedWarning(pick.value)) return;
+      work(invite, "Inviting…", error, async () => {
+        try {
+          await Api.call("addMember", { email: address });
+          const id = pick.value === "new" ? (await Api.call("savePerson", { name: name.value, relation: relation.value })).id : pick.value;
+          await Api.call("linkBook", { id, email: address });
+        } finally { await refresh(); }
+        busy = false;
+        familyAccess(address);
+      });
+    } }, h("h2", {}, "Invite someone"), h("label", {}, "Their Gmail address", email), h("label", {}, "Their book", pick), newBook, error, h("div", {}, invite)));
+}
+
+// ---------- Start ----------
+$("add-document").addEventListener("click", () => documentForm());
+$("show-all").addEventListener("click", () => { chosen = ""; draw(); });
+$("edit-person").addEventListener("click", () => personForm(person(chosen)));
+$("lock-book").addEventListener("click", lockBook);
+$("family-access").addEventListener("click", () => familyAccess());
+$("sign-out").addEventListener("click", () => Api.signOut());
+$("search").addEventListener("input", drawDocuments);
+
+function welcome(message, status) {
+  $("welcome-message").textContent = message;
+  $("welcome-message").hidden = !message;
+  $("welcome-status").textContent = status;
+}
+Api.start(async () => {
+  welcome("", "Opening your vault…");
+  $("google-button").hidden = true;
+  try {
+    vault = await Api.call("list");
+    $("welcome").hidden = true;
+    $("app").hidden = false;
+    draw();
+  } catch (e) {
+    $("google-button").hidden = false;
+    if (e.code === "not_member") Api.forget();
+    welcome(e.message, e.code === "not_member" ? "To use another account, press the button above." : "");
+  }
+}).then(() => { if ($("welcome-status").textContent.startsWith("Loading")) welcome("", ""); }, (e) => welcome(e.message, ""));

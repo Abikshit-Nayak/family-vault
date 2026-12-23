@@ -1,23 +1,62 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; frame-src https://accounts.google.com/gsi/; connect-src https://accounts.google.com/gsi/ https://script.google.com https://script.googleusercontent.com; img-src 'self' blob: data:; base-uri 'none'; form-action 'none'">
-  <meta name="robots" content="noindex">
-  <meta name="referrer" content="strict-origin-when-cross-origin">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
-  <title>Family Vault</title>
-  <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="style.css">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; frame-src https://accounts.google.com/gsi/; connect-src https://accounts.google.com/gsi/ https://script.google.com https://script.googleusercontent.com; img-src 'self' blob: data:; base-uri 'none'; form-action 'none'">
+<title>Family Vault</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <main id="app"><p>Opening Family Vault…</p></main>
-  <div id="overlay" hidden></div>
-  <noscript><p>Family Vault needs JavaScript. Turn it on in your browser and reload.</p></noscript>
-  <script src="https://accounts.google.com/gsi/client" async></script>
-  <script src="config.js" defer></script>
-  <script src="api.js" defer></script>
-  <script src="app.js" defer></script>
+<main id="welcome" class="welcome">
+  <h1>Family Vault</h1>
+  <p>Private family documents</p>
+  <p id="welcome-message" role="alert" hidden></p>
+  <div id="google-button" class="google"></div>
+  <p id="welcome-status" class="soft" role="status">Loading sign-in…</p>
+</main>
+
+<div id="app" hidden>
+  <header>
+    <div class="wrap">
+      <div class="bar">
+        <h1>Family Vault</h1>
+        <button id="add-document" class="main" type="button">Add document</button>
+      </div>
+      <div id="books" class="books"></div>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="bar">
+      <h2 id="heading">All documents</h2>
+      <div class="actions">
+        <button id="show-all" type="button" hidden>Show all documents</button>
+        <button id="lock-book" type="button" hidden></button>
+        <button id="edit-person" type="button" hidden>Edit person</button>
+      </div>
+    </div>
+    <label class="search">Search<input id="search" type="search" placeholder="Document, person or note" autocomplete="off"></label>
+    <div id="documents"></div>
+  </main>
+  <footer class="wrap">
+    <span id="who" class="soft"></span>
+    <div class="actions">
+      <button id="family-access" type="button" hidden>Family access</button>
+      <button id="sign-out" type="button">Sign out</button>
+    </div>
+  </footer>
+</div>
+
+<dialog id="sheet"></dialog>
+<dialog id="confirm"></dialog>
+<dialog id="again"><div class="sheet"><h2>Sign in again</h2><p id="again-message">Google sign-in lasts one hour. Sign in and your work will carry on from here.</p><div id="again-button" class="google"></div></div></dialog>
+<div id="note" role="status" hidden></div>
+
+<script src="config.js"></script>
+<script src="api.js"></script>
+<script src="app.js"></script>
 </body>
 </html>

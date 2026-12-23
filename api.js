@@ -1,101 +1,109 @@
-// The only file that talks to the server and to Google sign-in.
-// The sign-in token lives in this variable only. It is never saved anywhere.
-let idToken = "";
+// The only file that talks to Google sign-in and the vault server.
+const Api = (() => {
+  let idToken = ""; // kept in memory only, never saved in the browser
+  let email = "";
+  let ready = false;
+  let waiting = null; // set while a request waits for the person to sign in again
+  let onSignIn = () => {};
+  const el = (id) => document.getElementById(id);
 
-async function call(action, data) {
-  const res = await fetch(CONFIG.API_URL, {
-    method: "POST",
-    credentials: "omit",
-    headers: { "Content-Type": "text/plain;charset=utf-8" },
-    body: JSON.stringify({ token: idToken, action, data }),
-  });
-  const reply = await res.json();
-  if (!reply.ok) throw Object.assign(new Error(reply.message), { code: reply.code });
-  return reply.data;
-}
+  function emailIn(token) {
+    const part = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    return String(JSON.parse(atob(part)).email || "").toLowerCase();
+  }
 
-const Vault = (() => {
-  let session = 0;       // goes up on sign out, so late replies are thrown away
-  let waiting = null;    // one shared wait while someone signs in again
-  let handlers = {};     // { signedIn(), needSignIn() }
-
-  const cancelled = () => Object.assign(new Error("Signed out."), { code: "cancelled" });
-
-  function onCredential(response) {
-    idToken = response.credential;
+  function received(response) {
+    const next = emailIn(response.credential);
     if (waiting) {
-      const w = waiting;
+      if (email && next !== email) {
+        el("again-message").textContent = "That is a different account. Sign in with " + email + " to carry on.";
+        return;
+      }
+      idToken = response.credential;
+      el("again").close();
+      waiting.done();
       waiting = null;
-      w.resolve();
-    } else {
-      handlers.signedIn();
+      return;
     }
+    idToken = response.credential;
+    email = next;
+    onSignIn();
   }
 
-  function start(h) {
-    handlers = h;
-    google.accounts.id.initialize({ client_id: CONFIG.CLIENT_ID, callback: onCredential, auto_select: true });
+  function button(id) {
+    el(id).replaceChildren();
+    google.accounts.id.renderButton(el(id), { theme: "outline", size: "large", text: "signin_with", width: 260 });
   }
 
-  function showButton(box) {
-    box.replaceChildren();
-    google.accounts.id.renderButton(box, { theme: "outline", size: "large", width: 280, text: "signin_with" });
-    google.accounts.id.prompt();
+  function start(handler) {
+    onSignIn = handler;
+    if (!CONFIG.CLIENT_ID || !CONFIG.API_URL) return Promise.reject(new Error("This vault is not set up yet."));
+    return new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "https://accounts.google.com/gsi/client";
+      script.onload = () => {
+        google.accounts.id.initialize({ client_id: CONFIG.CLIENT_ID, callback: received, auto_select: true });
+        ready = true;
+        button("google-button");
+        google.accounts.id.prompt();
+        resolve();
+      };
+      script.onerror = () => reject(new Error("Google sign-in did not load. Check your connection, then reload the page."));
+      document.head.append(script);
+    });
   }
 
-  function waitForSignIn() {
+  function signInAgain() {
     if (!waiting) {
-      let resolve, reject;
-      const promise = new Promise((a, b) => { resolve = a; reject = b; });
-      waiting = { promise, resolve, reject };
-      idToken = "";
-      handlers.needSignIn();
+      waiting = {};
+      waiting.promise = new Promise((done) => { waiting.done = done; });
+      el("again-message").textContent = "Google sign-in lasts one hour. Sign in and your work will carry on from here.";
+      button("again-button");
+      el("again").showModal();
     }
     return waiting.promise;
   }
 
   async function send(action, data) {
+    let reply;
     try {
-      return await call(action, data);
-    } catch (err) {
-      if (err.code) throw err;
-      throw Object.assign(new Error("Could not reach the server. Check your internet connection and try again."), { code: "network" });
+      // text/plain matters: Apps Script cannot answer the extra check browsers make before a JSON request.
+      const res = await fetch(CONFIG.API_URL, {
+        method: "POST",
+        credentials: "omit",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify({ token: idToken, action, data }),
+      });
+      reply = await res.json();
+    } catch {
+      throw Object.assign(new Error("The vault could not be reached. Check your connection and try again."), { code: "network" });
     }
+    if (!reply.ok) throw Object.assign(new Error(reply.message), { code: reply.code });
+    return reply.data;
   }
 
-  // Sends a request. If the sign-in has expired, asks to sign in and repeats it once.
-  async function request(action, data) {
-    const started = session;
-    const check = () => { if (started !== session) throw cancelled(); };
+  async function call(action, data) {
     try {
-      let result;
-      try {
-        result = await send(action, data);
-      } catch (err) {
-        check();
-        if (err.code !== "signed_out") throw err;
-        await waitForSignIn();
-        check();
-        result = await send(action, data);
-      }
-      check();
-      return result;
-    } catch (err) {
-      check();
-      throw err;
+      return await send(action, data);
+    } catch (e) {
+      if (e.code !== "signed_out" || !ready) throw e;
+      await signInAgain();
+      return send(action, data);
     }
   }
 
   function signOut() {
-    session++;
     idToken = "";
-    if (window.google) google.accounts.id.disableAutoSelect();
-    if (waiting) {
-      const w = waiting;
-      waiting = null;
-      w.reject(cancelled());
-    }
+    if (ready) google.accounts.id.disableAutoSelect();
+    location.reload(); // clears every document and name from the page
   }
 
-  return { start, showButton, request, signOut };
+  // For an account without an invitation: stay on the sign-in screen and let the person choose another.
+  function forget() {
+    idToken = "";
+    email = "";
+    google.accounts.id.disableAutoSelect();
+  }
+
+  return { start, call, signOut, forget };
 })();
