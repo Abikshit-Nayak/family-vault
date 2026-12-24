@@ -4,7 +4,7 @@ const TYPES = ["Aadhaar card", "PAN card", "Passport", "Voter ID", "Driving lice
 const RELATIONS = ["Self", "Spouse", "Father", "Mother", "Son", "Daughter", "Brother", "Sister", "Grandfather", "Grandmother", "Other"];
 const EXTENSION = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "application/pdf": "pdf" };
 const MAX_BYTES = 10 * 1024 * 1024;
-const HOUSE_RULE = "Hidden from other family members. The vault account can still open it.";
+const HOUSE_RULE = "Hidden from other family members.";
 
 let vault = { me: {}, people: [], documents: [], members: [] };
 let chosen = ""; // the id of the chosen book, or empty for all documents
@@ -108,7 +108,7 @@ function drawDocuments() {
 }
 
 function choose(p) {
-  if (!p.canOpen) return note("This book is locked. Only its owner and the vault account can open it.");
+  if (!p.canOpen) return note("This book is locked.");
   chosen = chosen === p.id ? "" : p.id;
   draw();
 }
@@ -193,7 +193,7 @@ async function lockBook() {
   if (!p) return;
   const others = "All members will be able to see the documents in it that are not locked one by one.";
   if (p.locked && !await sure(`Unlock this book? ${others}`, "Unlock")) return;
-  if (!p.locked && !await sure("Lock this book? Other family members will see only the name and \"Locked\". The vault account can still open it.", "Lock")) return;
+  if (!p.locked && !await sure("Lock this book? Other family members will see only the name and \"Locked\".", "Lock")) return;
   $("lock-book").dataset.live = "1"; // draw() sets the new text
   await work($("lock-book"), p.locked ? "Unlocking…" : "Locking…", null, async () => {
     await Api.call("setLock", { kind: "person", id: p.id, locked: !p.locked });
